@@ -48,6 +48,8 @@ feature_overrides.EnableFeature(download::features::kEnableDownloadSaveAsContext
 #if 0
 d}
 /#include "components\/autofill\/core\/common\/autofill_features.h"/a#include "components/download/public/common/download_features.h"' chrome/browser/chrome_browser_field_trials.cc
+# Keep kLoadAllTabsAtStartup disabled so restored background tabs load on demand.
+sed -i '/feature_overrides.EnableFeature(chrome::android::kLoadAllTabsAtStartup);/d' chrome/browser/chrome_browser_field_trials.cc
 sed -i '/{"load-all-tabs-at-startup",/,/},/d' chrome/browser/about_flags.cc
 
 # accessibility
@@ -67,6 +69,71 @@ else
 sed -i 's|DeviceFormFactor.isNonMultiDisplayContextOnTablet(context)|(true \|\| &)|' chrome/browser/devtools/android/java/src/org/chromium/chrome/browser/devtools/DevToolsWindowAndroid.java
 fi
 sed -i 's|TabUtils.isUsingDesktopUserAgent(mItemDelegate.getWebContents())|(true \|\| TabUtils.isUsingDesktopUserAgent(mItemDelegate.getWebContents()))|' chrome/android/java/src/org/chromium/chrome/browser/contextmenu/ChromeContextMenuPopulator.java
+
+# dev: open frontend as a browser tab instead of a separate activity
+python3 - <<'PY'
+from pathlib import Path
+
+window = Path("chrome/browser/devtools/devtools_window.cc")
+source = window.read_text()
+include_anchor = '#include "chrome/android/chrome_jni_headers/DevToolsActivity_jni.h"\n'
+tab_model_includes = [
+    '#include "chrome/browser/ui/android/tab_model/tab_model.h"\n',
+    '#include "chrome/browser/ui/android/tab_model/tab_model_list.h"\n',
+]
+missing_includes = [line for line in tab_model_includes if line not in source]
+if missing_includes:
+    if include_anchor not in source:
+        raise SystemExit(f"Could not find Android DevTools include in {window}")
+    source = source.replace(include_anchor, include_anchor + "".join(missing_includes), 1)
+
+activity_launch = """  if (!owned_main_web_contents_ || launched_activity_) {
+    return;
+  }
+  JNIEnv* env = base::android::AttachCurrentThread();
+  Java_DevToolsActivity_launchDevToolsActivity(
+      env, main_web_contents_->GetJavaWebContents());
+
+  launched_activity_ = true;
+"""
+open_in_tab = """  content::WebContents* inspected_web_contents = GetInspectedWebContents();
+  TabModel* tab_model =
+      inspected_web_contents
+          ? TabModelList::GetTabModelForWebContents(inspected_web_contents)
+          : nullptr;
+  if (!tab_model) {
+    TabModelList::ForEach(profile_, [&tab_model](TabModel* model) {
+      if (model->GetTabModelType() != TabModel::TabModelType::kStandard) {
+        return true;
+      }
+      tab_model = model;
+      return false;
+    });
+  }
+  if (!tab_model || !owned_main_web_contents_) {
+    return;
+  }
+
+  tab_model->CreateTab(
+      nullptr,
+      OwnedMainWebContents::TakeWebContents(
+          std::move(owned_main_web_contents_)),
+      TabModel::kInvalidIndex,
+      TabModel::TabLaunchType::FROM_RECENT_TABS_FOREGROUND,
+      /*should_pin=*/false);
+"""
+if open_in_tab not in source:
+    if activity_launch not in source:
+        raise SystemExit(f"Could not find DevTools activity launch in {window}")
+    source = source.replace(activity_launch, open_in_tab, 1)
+window.write_text(source)
+
+header = Path("chrome/browser/devtools/devtools_window.h")
+source = header.read_text()
+activity_state = "  bool launched_activity_ = false;\n"
+if activity_state in source:
+    header.write_text(source.replace(activity_state, "", 1))
+PY
 
 # dev: incognito
 sed -i 's|intent.putExtra(DevToolsActivity.WEB_CONTENTS_KEY, webContents);|&intent.putExtra("org.chromium.chrome.browser.devtools.DevTools.Incognito", webContents.isIncognito());|' chrome/android/java/src/org/chromium/chrome/browser/devtools/DevToolsActivity.java
